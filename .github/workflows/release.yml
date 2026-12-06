@@ -1,0 +1,86 @@
+name: Release
+
+# Publishes the package to NuGet and cuts the matching GitHub release when a v* tag is pushed.
+#
+# Authentication is an API key in the `NUGET_API_KEY` repository secret (nuget.org → API Keys,
+# scope "Push new packages and package versions", glob `We.Mediator`).
+#
+# Both halves are idempotent: `--skip-duplicate` makes re-pushing a published version a no-op,
+# and an existing GitHub release for the tag is left alone.
+
+on:
+  push:
+    tags: ['v*']
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # required to create the GitHub release
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 8.0.x
+          global-json-file: global.json
+
+      - name: Check the tag matches <Version>
+        id: version
+        run: |
+          VERSION=$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' Directory.Build.props)
+          TAG="${GITHUB_REF_NAME#v}"
+          echo "tag=$TAG props=$VERSION"
+          test -n "$VERSION" || { echo "::error::No <Version> in Directory.Build.props"; exit 1; }
+          test "$TAG" = "$VERSION" || { echo "::error::Tag $GITHUB_REF_NAME does not match <Version> $VERSION"; exit 1; }
+          echo "value=$VERSION" >> "$GITHUB_OUTPUT"
+
+      # Fails before anything is published when the changelog has no notes for this version.
+      - name: Build the release notes from the changelog
+        run: |
+          VERSION="${{ steps.version.outputs.value }}"
+          awk -v v="$VERSION" '
+            /^## / { if (found) exit; if (index($0, "## " v " ") == 1 || index($0, "## [" v "]") == 1) { found = 1; next } }
+            found { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          if ! grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md"; then
+            echo "::error::CHANGELOG.md has no (or an empty) section for $VERSION"
+            exit 1
+          fi
+          cat >> "$RUNNER_TEMP/notes.md" <<'FOOTER'
+
+          ---
+
+          **Install:** `dotnet add package We.Mediator`
+          FOOTER
+
+      - run: dotnet build -c Release
+
+      - run: dotnet test -c Release --no-build
+
+      - run: dotnet pack -c Release --no-build -o artifacts
+
+      - name: Push to NuGet
+        env:
+          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+        run: |
+          dotnet nuget push "artifacts/*.nupkg" \
+            --api-key "$NUGET_API_KEY" \
+            --source https://api.nuget.org/v3/index.json \
+            --skip-duplicate
+
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="$GITHUB_REF_NAME"
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "::notice::A GitHub release for $TAG already exists — skipping."
+            exit 0
+          fi
+          gh release create "$TAG" artifacts/*.nupkg \
+            --title "$TAG" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            --verify-tag

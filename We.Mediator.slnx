@@ -1,0 +1,11 @@
+<Solution>
+  <Folder Name="/samples/">
+    <Project Path="samples/We.Mediator.Sample/We.Mediator.Sample.csproj" />
+  </Folder>
+  <Folder Name="/src/">
+    <Project Path="src/We.Mediator/We.Mediator.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/We.Mediator.Tests/We.Mediator.Tests.csproj" />
+  </Folder>
+</Solution>
