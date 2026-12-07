@@ -7,8 +7,8 @@ name: Release
 # (scope: push new packages and versions). The nuget.org profile name goes in the repository VARIABLE
 # `NUGET_USER` (Settings → Secrets and variables → Actions → Variables).
 #
-# Both halves are idempotent: `--skip-duplicate` makes re-pushing a published version a no-op,
-# and an existing GitHub release for the tag is left alone.
+# A push nuget.org rejects (e.g. the version already exists) FAILS the job on purpose — `--skip-duplicate` is not used,
+# because it once hid a rejected first release. Re-running a published tag therefore fails at the push step.
 
 on:
   push:
@@ -73,7 +73,7 @@ jobs:
           user: ${{ vars.NUGET_USER }}
 
       - name: Push to nuget.org
-        run: dotnet nuget push "artifacts/*.nupkg" --api-key "${{ steps.login.outputs.NUGET_API_KEY }}" --source https://api.nuget.org/v3/index.json --skip-duplicate
+        run: dotnet nuget push "artifacts/*.nupkg" --api-key "${{ steps.login.outputs.NUGET_API_KEY }}" --source https://api.nuget.org/v3/index.json
 
       - name: Create the GitHub release
         env:

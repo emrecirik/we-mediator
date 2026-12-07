@@ -6,6 +6,13 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+## 0.1.1 — 2026-12-07
+
+### Fixed
+
+- First nuget.org release: 0.1.0 could not be published (nuget.org reported the version as already existing); no code changes.
+- Release workflow fails when nuget.org rejects the push instead of silently skipping it.
+
 ## 0.1.0 — 2026-12-06
 
 ### Added
