@@ -2,8 +2,10 @@ name: Release
 
 # Publishes the package to NuGet and cuts the matching GitHub release when a v* tag is pushed.
 #
-# Authentication is an API key in the `NUGET_API_KEY` repository secret (nuget.org → API Keys,
-# scope "Push new packages and package versions", glob `We.Mediator`).
+# Authentication is nuget.org Trusted Publishing (OIDC): no long-lived API key is stored. One-off setup on
+# nuget.org → your profile → Trusted Publishing: owner `emrecirik`, repository `we-mediator`, workflow `release.yml`
+# (scope: push new packages and versions). The nuget.org profile name goes in the repository VARIABLE
+# `NUGET_USER` (Settings → Secrets and variables → Actions → Variables).
 #
 # Both halves are idempotent: `--skip-duplicate` makes re-pushing a published version a no-op,
 # and an existing GitHub release for the tag is left alone.
@@ -17,6 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write # required to create the GitHub release
+      id-token: write # required for nuget.org Trusted Publishing (OIDC)
     steps:
       - uses: actions/checkout@v5
         with:
@@ -62,14 +65,15 @@ jobs:
 
       - run: dotnet pack -c Release --no-build -o artifacts
 
-      - name: Push to NuGet
-        env:
-          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
-        run: |
-          dotnet nuget push "artifacts/*.nupkg" \
-            --api-key "$NUGET_API_KEY" \
-            --source https://api.nuget.org/v3/index.json \
-            --skip-duplicate
+      # Short-lived (1 h) API key from nuget.org in exchange for the GitHub OIDC token; requested right before the push.
+      - name: NuGet login (Trusted Publishing)
+        uses: NuGet/login@v1
+        id: login
+        with:
+          user: ${{ vars.NUGET_USER }}
+
+      - name: Push to nuget.org
+        run: dotnet nuget push "artifacts/*.nupkg" --api-key "${{ steps.login.outputs.NUGET_API_KEY }}" --source https://api.nuget.org/v3/index.json --skip-duplicate
 
       - name: Create the GitHub release
         env:
