@@ -1,7 +1,7 @@
 # We.Mediator
 
-[![NuGet](https://img.shields.io/nuget/v/We.Mediator.svg)](https://www.nuget.org/packages/We.Mediator)
-[![NuGet downloads](https://img.shields.io/nuget/dt/We.Mediator.svg)](https://www.nuget.org/packages/We.Mediator)
+[![NuGet](https://img.shields.io/nuget/v/WeMediator.svg)](https://www.nuget.org/packages/WeMediator)
+[![NuGet downloads](https://img.shields.io/nuget/dt/WeMediator.svg)](https://www.nuget.org/packages/WeMediator)
 [![CI](https://github.com/emrecirik/we-mediator/actions/workflows/ci.yml/badge.svg)](https://github.com/emrecirik/we-mediator/actions/workflows/ci.yml)
 [![MIT License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![.NET 8 | 10](https://img.shields.io/badge/.NET-8%20%7C%2010-512bd4.svg)](https://dotnet.microsoft.com)
@@ -32,7 +32,7 @@ Free, open-source mediator for .NET — MIT. A drop-in-style alternative to Medi
 ## Install
 
 ```bash
-dotnet add package We.Mediator
+dotnet add package WeMediator
 ```
 
 ## Quick start

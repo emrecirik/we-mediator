@@ -6,6 +6,12 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+## 0.1.2 — 2026-12-07
+
+### Changed
+
+- NuGet package ID is now `WeMediator` (the `We.` prefix is reserved on nuget.org). The namespace stays `We.Mediator`; no code changes.
+
 ## 0.1.1 — 2026-12-07
 
 ### Fixed

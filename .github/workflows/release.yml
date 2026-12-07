@@ -56,7 +56,7 @@ jobs:
 
           ---
 
-          **Install:** `dotnet add package We.Mediator`
+          **Install:** `dotnet add package WeMediator`
           FOOTER
 
       - run: dotnet build -c Release

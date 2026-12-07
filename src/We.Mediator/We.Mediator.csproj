@@ -6,7 +6,7 @@
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
 
     <IsPackable>true</IsPackable>
-    <PackageId>We.Mediator</PackageId>
+    <PackageId>WeMediator</PackageId>
     <Description>Free, open-source mediator for .NET — MIT. Requests, notifications, streams and pipeline behaviors on Microsoft.Extensions.DependencyInjection. A drop-in-style alternative to MediatR.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
