@@ -20,9 +20,17 @@
 - Birden çok handler'lı bildirimler ve üç yayın stratejisi: `Sequential` (ilk hatada durur),
   `SequentialAll` (hepsini çalıştırır, sonra `AggregateException` fırlatır) ve `Parallel`
   (`Task.WhenAll`)
-- Akış istekleri (`IStreamRequest<T>` → `IAsyncEnumerable<T>`)
-- Assembly taraması istek, bildirim ve akış handler'larını kaydeder; aynı isteğe iki handler
-  **kayıt anında** hata verir, ilk çağrıda değil
+- Akış istekleri (`IStreamRequest<T>` → `IAsyncEnumerable<T>`) ve onlara özel akış behavior'ları
+  (`IStreamPipelineBehavior<TRequest, T>`)
+- İstek pre/post processor'ları ve bir yanıtla toparlayabilen (`IRequestExceptionHandler`) ya da
+  yalnız gözlemleyen (`IRequestExceptionAction`) exception handler'lar — MediatR modeli
+- Tipi yalnız çalışma zamanında bilinen mesajlar için `Send(object)`, `CreateStream(object)` ve
+  `Publish(object)`; üç strateji yetmediğinde özel `INotificationPublisher`
+- **Yerleşik OpenTelemetry**: her `Send` ve `Publish` için bir activity ve süre histogramı; ek paket
+  yok, dinleyen yoksa maliyet yok
+- Assembly taraması handler'ları, processor'ları ve exception handler'ları kaydeder; aynı isteğe iki
+  handler **kayıt anında** hata verir, ilk çağrıda değil — `ValidateHandlers` ise handler'ı **hiç
+  olmayan** her isteği yine kayıt anında bildirir
 - Her yerde `CancellationToken` — `next()`'i token'sız çağıran bir behavior bile çağıranın token'ını
   handler'a ulaştırır
 - Tek bağımlılık: `Microsoft.Extensions.DependencyInjection.Abstractions`. `dynamic` yok; reflection
@@ -163,6 +171,84 @@ await foreach (var n in mediator.CreateStream(new Countdown(3)))
 }
 ```
 
+Akış behavior'ları bir akışı, pipeline behavior'larının isteği sardığı gibi sarar ve aynı şekilde
+listelenir: `o.AddOpenStreamBehavior(typeof(X<,>))` veya `o.AddStreamBehavior<Countdown, int, X>()`.
+
+## Processor'lar ve exception handler'lar
+
+Handler'lar gibi assembly taramasıyla bulunur. `AuditPreProcessor<TRequest>` gibi açık generic olanlar
+da kaydedilir; hangi isteklerde çalışacaklarını generic kısıtları belirler.
+
+```csharp
+public sealed class AuditPreProcessor<TRequest> : IRequestPreProcessor<TRequest>
+    where TRequest : IAudited
+{
+    public Task Process(TRequest request, CancellationToken cancellationToken) => /* ... */ Task.CompletedTask;
+}
+
+public sealed class NotFoundToNull : IRequestExceptionHandler<GetOrder, Order?, KeyNotFoundException>
+{
+    public Task Handle(GetOrder request, KeyNotFoundException exception, RequestExceptionHandlerState<Order?> state, CancellationToken cancellationToken)
+    {
+        state.SetHandled(null); // Send hata fırlatmak yerine null döndürür
+        return Task.CompletedTask;
+    }
+}
+```
+
+- Pre-processor'lar handler'dan hemen önce, post-processor'lar handler başarılı olduktan hemen sonra
+  çalışır; ikisi de pipeline behavior'larının içindedir.
+- `Send` hata fırlattığında exception handler'lar en türemiş exception tipinden `Exception`'a doğru
+  çalışır; `SetHandled` çağıran ilk handler kazanır. Hiçbiri çağırmazsa exception için kayıtlı her
+  `IRequestExceptionAction` çalışır ve asıl exception değişmeden yeniden fırlatılır.
+
+## Çalışma zamanında tiplenen mesajlar ve özel publisher
+
+```csharp
+object message = JsonSerializer.Deserialize(json, type)!;
+object? response = await mediator.Send(message); // ya da Publish(message), CreateStream(message)
+```
+
+```csharp
+public sealed class LoggingPublisher(ILogger<LoggingPublisher> logger) : INotificationPublisher
+{
+    public async Task Publish(IEnumerable<NotificationHandlerExecutor> handlers, INotification notification, CancellationToken cancellationToken)
+    {
+        foreach (var handler in handlers)
+        {
+            logger.LogInformation("{Handler}", handler.HandlerInstance.GetType().Name);
+            await handler.HandlerCallback(notification, cancellationToken);
+        }
+    }
+}
+
+services.AddWeMediator(o => o.RegisterServicesFromAssemblyContaining<Program>().UseNotificationPublisher<LoggingPublisher>());
+```
+
+## OpenTelemetry
+
+Her `Send` ve `Publish` bir activity başlatır (`Send CreateOrder`, `Publish OrderCreated`) ve süresini
+`we_mediator.request.duration` histogramına (saniye) yazar; etiketler: işlem, istek tipi ve hata
+durumunda `error.type`. `WeMediatorDiagnostics`'teki adlarla açın:
+
+```csharp
+builder.Services.AddOpenTelemetry()
+    .WithTracing(t => t.AddSource(WeMediatorDiagnostics.ActivitySourceName))
+    .WithMetrics(m => m.AddMeter(WeMediatorDiagnostics.MeterName));
+```
+
+## Başlangıçta doğrulama
+
+```csharp
+services.AddWeMediator(o =>
+{
+    o.RegisterServicesFromAssemblyContaining<Program>();
+    o.ValidateHandlers = true; // handler'ı olmayan her istek ve akış isteğini listeleyerek burada hata verir
+});
+```
+
+Elle kaydettiğiniz handler'lar `AddWeMediator`'dan önce eklenmelidir.
+
 ## MediatR'dan geçiş
 
 Handler kodunun çoğu namespace değişikliğinden sonra olduğu gibi derlenir. Farklar:
@@ -179,9 +265,13 @@ Handler kodunun çoğu namespace değişikliğinden sonra olduğu gibi derlenir.
 | Void istek | `IRequest` (`Unit` yok) | `IRequest`, `IRequest<Unit>`'tir; `Send` `Task<Unit>` döndürür |
 | Void handler | `IRequestHandler<T>` ve `Task Handle(...)` | `RequestHandler<T>`'den türetip `override Task Handle(...)`, ya da `Task<Unit>` döndüren `IRequestHandler<T>` |
 | Yayın stratejisi | `cfg.NotificationPublisher = new TaskWhenAllPublisher()` | `o.PublishStrategy = NotificationPublishStrategy.Parallel` |
+| Özel publisher | `cfg.NotificationPublisherType = typeof(X)` | `o.UseNotificationPublisher<X>()` |
+| Akış behavior'ı | `cfg.AddOpenStreamBehavior(...)`, `cfg.AddStreamBehavior<IStreamPipelineBehavior<Req, Res>, X>()` | `o.AddOpenStreamBehavior(...)`, `o.AddStreamBehavior<Req, Res, X>()` |
 | Handler ömrü | `cfg.Lifetime` | `o.Lifetime` (mediator, handler'lar ve behavior'lar) |
 | Çift handler | bildirilmez | kayıt anında `InvalidOperationException` |
-| `Send(object)`, akış behavior'ları, pre/post processor'lar, exception handler'lar | var | yok — pipeline behavior kullanın |
+| `Send(object)`, pre/post processor'lar, exception handler ve action'lar | var | aynı arayüzler, taramayla bulunur |
+| Eksik handler | ilk `Send`'de hata | `o.ValidateHandlers = true` ile kayıt anında da |
+| Tracing ve metrikler | yerleşik değil | yerleşik `ActivitySource` ve `Meter` |
 | Lisans | çoğu kullanım için ticari lisans (v13'ten itibaren) | MIT |
 
 ## Katkı

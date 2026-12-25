@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Diagnostics.Metrics;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace We.Mediator.Tests;
@@ -255,7 +257,11 @@ public sealed class MediatorTests
         Assert.Equal(2, services.Count(d => d.ServiceType == typeof(INotificationHandler<Note>)));
         Assert.Contains(services, d => d.ServiceType == typeof(IStreamRequestHandler<CountTo, int>));
         Assert.DoesNotContain(services, d => d.ImplementationType == typeof(SecondPingHandler));
-        Assert.DoesNotContain(services, d => d.ImplementationType?.IsGenericTypeDefinition == true && d.ServiceType != typeof(IPipelineBehavior<,>));
+        Assert.DoesNotContain(services, d => d.ImplementationType?.IsGenericTypeDefinition == true && d.ServiceType != typeof(IRequestPreProcessor<>));
+        Assert.Contains(services, d => d.ServiceType == typeof(IRequestPreProcessor<>) && d.ImplementationType == typeof(TracePreProcessor<>));
+        Assert.Contains(services, d => d.ServiceType == typeof(IRequestPostProcessor<TracedPing, string>));
+        Assert.Contains(services, d => d.ServiceType == typeof(IRequestExceptionHandler<Explode, string, Exception>));
+        Assert.Contains(services, d => d.ServiceType == typeof(IRequestExceptionAction<Explode, Exception>));
     }
 
     [Fact]
@@ -345,5 +351,214 @@ public sealed class MediatorTests
         using var sp = Build();
         var mediator = sp.GetRequiredService<IMediator>();
         Assert.NotEqual(await mediator.Send(new InstanceProbe(), Ct), await mediator.Send(new InstanceProbe(), Ct));
+    }
+
+    // ---- Object overloads ----
+
+    [Fact]
+    public async Task Send_object_dispatches_on_the_runtime_type()
+    {
+        using var sp = Build();
+        var sender = sp.GetRequiredService<ISender>();
+        Assert.Equal("Pong: x", await sender.Send((object)new Ping("x"), Ct));
+        Assert.Equal(Unit.Value, await sender.Send((object)new VoidCommand("v"), Ct));
+    }
+
+    [Fact]
+    public async Task Send_object_rejects_null_and_non_requests()
+    {
+        using var sp = Build();
+        var sender = sp.GetRequiredService<ISender>();
+        await Assert.ThrowsAsync<ArgumentNullException>(() => sender.Send((object)null!, Ct));
+        var ex = await Assert.ThrowsAsync<ArgumentException>(() => sender.Send(new object(), Ct));
+        Assert.Contains("IRequest<TResponse>", ex.Message);
+    }
+
+    [Fact]
+    public async Task CreateStream_object_yields_boxed_items()
+    {
+        using var sp = Build();
+        var sender = sp.GetRequiredService<ISender>();
+        var items = new List<object?>();
+        await foreach (var item in sender.CreateStream((object)new CountTo(2), Ct))
+        {
+            items.Add(item);
+        }
+
+        Assert.Equal([1, 2], items);
+        Assert.Throws<ArgumentException>(() => sender.CreateStream(new Ping("x"), Ct));
+        Assert.Throws<ArgumentNullException>(() => sender.CreateStream((object)null!, Ct));
+    }
+
+    [Fact]
+    public async Task Publish_object_reaches_the_runtime_type_handlers()
+    {
+        using var sp = Build();
+        var publisher = sp.GetRequiredService<IPublisher>();
+        await publisher.Publish((object)new Note("o"), Ct);
+        Assert.Equal(["first:o", "second:o"], sp.GetRequiredService<Log>().Entries);
+        await Assert.ThrowsAsync<ArgumentNullException>(() => publisher.Publish((object)null!, Ct));
+        await Assert.ThrowsAsync<ArgumentException>(() => publisher.Publish(new object(), Ct));
+    }
+
+    // ---- Pre/post processors ----
+
+    [Fact]
+    public async Task Processors_run_around_the_handler_inside_the_behaviors()
+    {
+        using var sp = Build(o => o.AddOpenBehavior(typeof(OuterBehavior<,>)));
+        var request = new TracedPing();
+        Assert.Equal("traced", await sp.GetRequiredService<IMediator>().Send(request, Ct));
+        Assert.Equal(["pre", "handler", "post:traced"], request.Trail);
+        Assert.Equal(["outer:before", "outer:after"], sp.GetRequiredService<Log>().Entries);
+    }
+
+    // ---- Exception handlers and actions ----
+
+    [Fact]
+    public async Task Most_specific_exception_handler_recovers_and_skips_actions()
+    {
+        using var sp = Build();
+        Assert.Equal("recovered", await sp.GetRequiredService<IMediator>().Send(new Explode("invalid"), Ct));
+        Assert.Equal(["handler:InvalidOperationException"], sp.GetRequiredService<Log>().Entries);
+    }
+
+    [Fact]
+    public async Task Base_exception_handler_recovers_when_specific_ones_do_not_apply()
+    {
+        using var sp = Build();
+        Assert.Equal("fallback", await sp.GetRequiredService<IMediator>().Send(new Explode("fallback"), Ct));
+        Assert.Equal(["handler:Exception"], sp.GetRequiredService<Log>().Entries);
+    }
+
+    [Fact]
+    public async Task Unhandled_exception_runs_actions_then_propagates_unchanged()
+    {
+        using var sp = Build();
+        var ex = await Assert.ThrowsAsync<FormatException>(() => sp.GetRequiredService<IMediator>().Send(new Explode("fatal"), Ct));
+        Assert.Equal("fatal", ex.Message);
+        Assert.Equal(["handler:Exception", "action:FormatException"], sp.GetRequiredService<Log>().Entries);
+    }
+
+    // ---- Stream behaviors ----
+
+    [Fact]
+    public async Task Stream_behaviors_wrap_the_stream_in_registration_order()
+    {
+        using var sp = Build(o => o.AddOpenStreamBehavior(typeof(StreamLogBehavior<,>)).AddStreamBehavior<CountTo, int, TimesTenStreamBehavior>());
+        var items = new List<int>();
+        await foreach (var item in sp.GetRequiredService<IMediator>().CreateStream(new CountTo(2), Ct))
+        {
+            items.Add(item);
+        }
+
+        Assert.Equal([10, 20], items);
+        Assert.Equal(["stream:CountTo"], sp.GetRequiredService<Log>().Entries);
+    }
+
+    [Theory]
+    [InlineData(typeof(OuterBehavior<,>))]
+    [InlineData(typeof(TimesTenStreamBehavior))]
+    public void AddOpenStreamBehavior_rejects_types_that_are_not_open_generic_stream_behaviors(Type type)
+    {
+        var ex = Assert.Throws<ArgumentException>(() => new WeMediatorOptions().AddOpenStreamBehavior(type));
+        Assert.Contains("IStreamPipelineBehavior<TRequest, TResponse>", ex.Message);
+    }
+
+    // ---- Notification publisher ----
+
+    [Fact]
+    public async Task Custom_notification_publisher_replaces_the_strategy()
+    {
+        using var sp = Build(o => o.UseNotificationPublisher<ReversePublisher>());
+        await sp.GetRequiredService<IMediator>().Publish(new Note("x"), Ct);
+        Assert.Equal(["publisher", "second:x", "first:x"], sp.GetRequiredService<Log>().Entries);
+    }
+
+    // ---- Handler validation ----
+
+    [Fact]
+    public void ValidateHandlers_lists_every_request_without_a_handler()
+    {
+        var ex = Assert.Throws<InvalidOperationException>(() => new ServiceCollection().AddWeMediator(o =>
+        {
+            o.RegisterServicesFromAssemblyContaining<MediatorTests>();
+            o.ValidateHandlers = true;
+        }));
+        Assert.Contains("2 request type(s)", ex.Message);
+        Assert.Contains(typeof(Orphan).FullName!, ex.Message);
+        Assert.Contains(typeof(OrphanStream).FullName!, ex.Message);
+    }
+
+    [Fact]
+    public void ValidateHandlers_accepts_handlers_registered_by_hand_beforehand()
+    {
+        var services = new ServiceCollection();
+        services.AddTransient<IRequestHandler<Orphan, int>>(_ => throw new NotSupportedException());
+        services.AddTransient<IStreamRequestHandler<OrphanStream, int>>(_ => throw new NotSupportedException());
+        services.AddWeMediator(o =>
+        {
+            o.RegisterServicesFromAssemblyContaining<MediatorTests>();
+            o.ValidateHandlers = true;
+        });
+        Assert.Contains(services, d => d.ServiceType == typeof(IMediator));
+    }
+
+    // ---- Telemetry ----
+
+    [Fact]
+    public async Task Send_and_Publish_emit_activities_and_durations()
+    {
+        var activities = new List<Activity>();
+        using var activityListener = new ActivityListener
+        {
+            ShouldListenTo = s => s.Name == WeMediatorDiagnostics.ActivitySourceName,
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = a => { lock (activities) { activities.Add(a); } },
+        };
+        ActivitySource.AddActivityListener(activityListener);
+
+        var measurements = new List<Dictionary<string, object?>>();
+        using var meterListener = new MeterListener
+        {
+            InstrumentPublished = (instrument, listener) =>
+            {
+                if (instrument.Meter.Name == WeMediatorDiagnostics.MeterName && instrument.Name == WeMediatorDiagnostics.DurationInstrumentName)
+                {
+                    listener.EnableMeasurementEvents(instrument);
+                }
+            },
+        };
+        meterListener.SetMeasurementEventCallback<double>((_, value, tags, _) =>
+        {
+            var entry = new Dictionary<string, object?>();
+            foreach (var tag in tags)
+            {
+                entry[tag.Key] = tag.Value;
+            }
+
+            lock (measurements) { measurements.Add(entry); }
+        });
+        meterListener.Start();
+
+        using var sp = Build();
+        var mediator = sp.GetRequiredService<IMediator>();
+        await mediator.Send(new Ping("t"), Ct);
+        await mediator.Publish(new Note("t"), Ct);
+        await Assert.ThrowsAsync<FormatException>(() => mediator.Send(new Explode("fatal"), Ct));
+
+        var send = Assert.Single(activities, a => a.DisplayName == "Send Ping");
+        Assert.Equal(typeof(Ping).FullName, send.GetTagItem(WeMediatorDiagnostics.RequestTypeTag));
+        Assert.Equal(ActivityStatusCode.Unset, send.Status);
+        Assert.Single(activities, a => a.DisplayName == "Publish Note");
+        var failed = Assert.Single(activities, a => a.DisplayName == "Send Explode");
+        Assert.Equal(ActivityStatusCode.Error, failed.Status);
+        Assert.Equal(typeof(FormatException).FullName, failed.GetTagItem(WeMediatorDiagnostics.ErrorTypeTag));
+
+        Assert.Contains(measurements, m => (string?)m[WeMediatorDiagnostics.OperationTag] == "send"
+            && (string?)m[WeMediatorDiagnostics.RequestTypeTag] == typeof(Ping).FullName
+            && !m.ContainsKey(WeMediatorDiagnostics.ErrorTypeTag));
+        Assert.Contains(measurements, m => (string?)m[WeMediatorDiagnostics.OperationTag] == "publish");
+        Assert.Contains(measurements, m => m.TryGetValue(WeMediatorDiagnostics.ErrorTypeTag, out var error) && (string?)error == typeof(FormatException).FullName);
     }
 }

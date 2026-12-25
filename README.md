@@ -20,9 +20,17 @@ Free, open-source mediator for .NET — MIT. A drop-in-style alternative to Medi
 - Notifications with any number of handlers, three publish strategies: `Sequential` (stop at the
   first failure), `SequentialAll` (run all, then throw `AggregateException`) and `Parallel`
   (`Task.WhenAll`)
-- Stream requests (`IStreamRequest<T>` → `IAsyncEnumerable<T>`)
-- Assembly scanning that registers request, notification and stream handlers; two handlers for the
-  same request fail **at registration**, not at the first call
+- Stream requests (`IStreamRequest<T>` → `IAsyncEnumerable<T>`) with their own stream behaviors
+  (`IStreamPipelineBehavior<TRequest, T>`)
+- Request pre/post processors, and exception handlers that can recover with a response
+  (`IRequestExceptionHandler`) or just observe (`IRequestExceptionAction`) — the MediatR model
+- `Send(object)`, `CreateStream(object)` and `Publish(object)` for messages whose type is known only
+  at run time; a custom `INotificationPublisher` when the three strategies are not enough
+- **Built-in OpenTelemetry**: an activity and a duration histogram for every `Send` and `Publish`,
+  with no extra package and no cost when nobody listens
+- Assembly scanning that registers handlers, processors and exception handlers; two handlers for the
+  same request fail **at registration**, not at the first call — and `ValidateHandlers` also fails
+  at registration for every request that has **no** handler
 - `CancellationToken` everywhere — a behavior that calls `next()` without a token still passes the
   caller's token to the handler
 - One dependency: `Microsoft.Extensions.DependencyInjection.Abstractions`. No `dynamic`; reflection
@@ -163,6 +171,84 @@ await foreach (var n in mediator.CreateStream(new Countdown(3)))
 }
 ```
 
+Stream behaviors wrap a stream the way pipeline behaviors wrap a request, and are listed the same
+way: `o.AddOpenStreamBehavior(typeof(X<,>))` or `o.AddStreamBehavior<Countdown, int, X>()`.
+
+## Processors and exception handlers
+
+Found by assembly scanning, like handlers. An open generic one such as `AuditPreProcessor<TRequest>`
+is registered too, and its constraints decide which requests it runs for.
+
+```csharp
+public sealed class AuditPreProcessor<TRequest> : IRequestPreProcessor<TRequest>
+    where TRequest : IAudited
+{
+    public Task Process(TRequest request, CancellationToken cancellationToken) => /* ... */ Task.CompletedTask;
+}
+
+public sealed class NotFoundToNull : IRequestExceptionHandler<GetOrder, Order?, KeyNotFoundException>
+{
+    public Task Handle(GetOrder request, KeyNotFoundException exception, RequestExceptionHandlerState<Order?> state, CancellationToken cancellationToken)
+    {
+        state.SetHandled(null); // Send returns null instead of throwing
+        return Task.CompletedTask;
+    }
+}
+```
+
+- Pre-processors run just before the handler and post-processors just after it succeeds, both inside
+  the pipeline behaviors.
+- When `Send` throws, exception handlers run from the most derived exception type up to `Exception`;
+  the first that calls `SetHandled` wins. If none does, every `IRequestExceptionAction` for the
+  exception runs and the original exception is rethrown unchanged.
+
+## Runtime-typed messages and custom publishers
+
+```csharp
+object message = JsonSerializer.Deserialize(json, type)!;
+object? response = await mediator.Send(message); // or Publish(message), CreateStream(message)
+```
+
+```csharp
+public sealed class LoggingPublisher(ILogger<LoggingPublisher> logger) : INotificationPublisher
+{
+    public async Task Publish(IEnumerable<NotificationHandlerExecutor> handlers, INotification notification, CancellationToken cancellationToken)
+    {
+        foreach (var handler in handlers)
+        {
+            logger.LogInformation("{Handler}", handler.HandlerInstance.GetType().Name);
+            await handler.HandlerCallback(notification, cancellationToken);
+        }
+    }
+}
+
+services.AddWeMediator(o => o.RegisterServicesFromAssemblyContaining<Program>().UseNotificationPublisher<LoggingPublisher>());
+```
+
+## OpenTelemetry
+
+Every `Send` and `Publish` starts an activity (`Send CreateOrder`, `Publish OrderCreated`) and records
+its duration in the `we_mediator.request.duration` histogram (seconds), tagged with the operation, the
+request type and, on failure, `error.type`. Turn them on with the names in `WeMediatorDiagnostics`:
+
+```csharp
+builder.Services.AddOpenTelemetry()
+    .WithTracing(t => t.AddSource(WeMediatorDiagnostics.ActivitySourceName))
+    .WithMetrics(m => m.AddMeter(WeMediatorDiagnostics.MeterName));
+```
+
+## Startup validation
+
+```csharp
+services.AddWeMediator(o =>
+{
+    o.RegisterServicesFromAssemblyContaining<Program>();
+    o.ValidateHandlers = true; // throws here, listing every request and stream request without a handler
+});
+```
+
+Handlers you register by hand must be added before `AddWeMediator`.
+
 ## Migrating from MediatR
 
 Most handler code compiles unchanged after swapping namespaces. The differences:
@@ -179,9 +265,13 @@ Most handler code compiles unchanged after swapping namespaces. The differences:
 | Void request | `IRequest` (no `Unit`) | `IRequest` is `IRequest<Unit>`; `Send` returns `Task<Unit>` |
 | Void handler | `IRequestHandler<T>` with `Task Handle(...)` | derive from `RequestHandler<T>` and `override Task Handle(...)`, or implement `IRequestHandler<T>` returning `Task<Unit>` |
 | Publish strategy | `cfg.NotificationPublisher = new TaskWhenAllPublisher()` | `o.PublishStrategy = NotificationPublishStrategy.Parallel` |
+| Custom publisher | `cfg.NotificationPublisherType = typeof(X)` | `o.UseNotificationPublisher<X>()` |
+| Stream behavior | `cfg.AddOpenStreamBehavior(...)`, `cfg.AddStreamBehavior<IStreamPipelineBehavior<Req, Res>, X>()` | `o.AddOpenStreamBehavior(...)`, `o.AddStreamBehavior<Req, Res, X>()` |
 | Handler lifetime | `cfg.Lifetime` | `o.Lifetime` (mediator, handlers and behaviors) |
 | Duplicate handler | not reported | `InvalidOperationException` at registration |
-| `Send(object)`, stream behaviors, pre/post processors, exception handlers | supported | not included — use a pipeline behavior |
+| `Send(object)`, pre/post processors, exception handlers and actions | supported | same interfaces, found by scanning |
+| Missing handler | fails at the first `Send` | also at registration with `o.ValidateHandlers = true` |
+| Tracing and metrics | not built in | built-in `ActivitySource` and `Meter` |
 | License | commercial license for most uses (from v13) | MIT |
 
 ## Contributing

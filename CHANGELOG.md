@@ -6,6 +6,31 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Added
+
+- Stream behaviors: `IStreamPipelineBehavior<TRequest, TResponse>` and `StreamHandlerDelegate<T>`,
+  registered with `AddOpenStreamBehavior` or `AddStreamBehavior<TRequest, TResponse, TBehavior>`.
+- Request pre/post processors (`IRequestPreProcessor<TRequest>`, `IRequestPostProcessor<TRequest, TResponse>`),
+  run just around the handler inside the pipeline behaviors.
+- Exception handlers (`IRequestExceptionHandler<TRequest, TResponse, TException>`,
+  `RequestExceptionHandlerState<T>`) that can return a response instead of throwing, and exception
+  actions (`IRequestExceptionAction<TRequest, TException>`) that run before an unhandled exception is
+  rethrown. Processors and exception handlers are found by assembly scanning, open generic ones included.
+- `ISender.Send(object)`, `ISender.CreateStream(object)` and `IPublisher.Publish(object)` for
+  messages whose type is known only at run time (default interface methods, so existing
+  implementations still compile).
+- Custom notification publishers: `INotificationPublisher`, `NotificationHandlerExecutor` and
+  `WeMediatorOptions.UseNotificationPublisher<T>()`.
+- OpenTelemetry tracing and metrics with no new dependency: an activity per `Send`/`Publish` and the
+  `we_mediator.request.duration` histogram; names in `WeMediatorDiagnostics`.
+- `WeMediatorOptions.ValidateHandlers`: registration fails, listing every request and stream request
+  in the scanned assemblies that has no handler.
+
+### Changed
+
+- A request handler or behavior that throws synchronously now surfaces as a faulted task from `Send`
+  instead of a synchronous throw, so exception handlers see it. `await` behaves the same.
+
 ## 0.1.2 — 2026-12-07
 
 ### Changed

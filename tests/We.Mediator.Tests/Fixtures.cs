@@ -244,3 +244,126 @@ public sealed class CountToHandler : IStreamRequestHandler<CountTo, int>
 }
 
 public sealed record OrphanStream : IStreamRequest<int>;
+
+// ---- Pre/post processors ----
+
+public interface ITraced
+{
+    List<string> Trail { get; }
+}
+
+public sealed record TracedPing : IRequest<string>, ITraced
+{
+    public List<string> Trail { get; } = [];
+}
+
+public sealed class TracedPingHandler : IRequestHandler<TracedPing, string>
+{
+    public Task<string> Handle(TracedPing request, CancellationToken cancellationToken)
+    {
+        request.Trail.Add("handler");
+        return Task.FromResult("traced");
+    }
+}
+
+// Open generic and constrained: scanning registers it open, and it only runs for ITraced requests.
+public sealed class TracePreProcessor<TRequest> : IRequestPreProcessor<TRequest>
+    where TRequest : ITraced
+{
+    public Task Process(TRequest request, CancellationToken cancellationToken)
+    {
+        request.Trail.Add("pre");
+        return Task.CompletedTask;
+    }
+}
+
+public sealed class TracedPingPostProcessor : IRequestPostProcessor<TracedPing, string>
+{
+    public Task Process(TracedPing request, string response, CancellationToken cancellationToken)
+    {
+        request.Trail.Add("post:" + response);
+        return Task.CompletedTask;
+    }
+}
+
+// ---- Exception handlers and actions ----
+
+public sealed record Explode(string Kind) : IRequest<string>;
+
+public sealed class ExplodeHandler : IRequestHandler<Explode, string>
+{
+    // Throws synchronously on purpose: exception handlers must still see it.
+    public Task<string> Handle(Explode request, CancellationToken cancellationToken) => request.Kind == "invalid"
+        ? throw new InvalidOperationException("invalid")
+        : Task.FromException<string>(new FormatException(request.Kind));
+}
+
+public sealed class ExplodeInvalidHandler(Log log) : IRequestExceptionHandler<Explode, string, InvalidOperationException>
+{
+    public Task Handle(Explode request, InvalidOperationException exception, RequestExceptionHandlerState<string> state, CancellationToken cancellationToken)
+    {
+        log.Add("handler:InvalidOperationException");
+        state.SetHandled("recovered");
+        return Task.CompletedTask;
+    }
+}
+
+public sealed class ExplodeFallbackHandler(Log log) : IRequestExceptionHandler<Explode, string, Exception>
+{
+    public Task Handle(Explode request, Exception exception, RequestExceptionHandlerState<string> state, CancellationToken cancellationToken)
+    {
+        log.Add("handler:Exception");
+        if (request.Kind == "fallback")
+        {
+            state.SetHandled("fallback");
+        }
+
+        return Task.CompletedTask;
+    }
+}
+
+public sealed class ExplodeAction(Log log) : IRequestExceptionAction<Explode, Exception>
+{
+    public Task Execute(Explode request, Exception exception, CancellationToken cancellationToken)
+    {
+        log.Add("action:" + exception.GetType().Name);
+        return Task.CompletedTask;
+    }
+}
+
+// ---- Stream behaviors ----
+
+public sealed class StreamLogBehavior<TRequest, TResponse>(Log log) : IStreamPipelineBehavior<TRequest, TResponse>
+    where TRequest : notnull
+{
+    public IAsyncEnumerable<TResponse> Handle(TRequest request, StreamHandlerDelegate<TResponse> next, CancellationToken cancellationToken)
+    {
+        log.Add("stream:" + typeof(TRequest).Name);
+        return next();
+    }
+}
+
+public sealed class TimesTenStreamBehavior : IStreamPipelineBehavior<CountTo, int>
+{
+    public async IAsyncEnumerable<int> Handle(CountTo request, StreamHandlerDelegate<int> next, [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        await foreach (var item in next(cancellationToken).WithCancellation(cancellationToken))
+        {
+            yield return item * 10;
+        }
+    }
+}
+
+// ---- Notification publisher ----
+
+public sealed class ReversePublisher(Log log) : INotificationPublisher
+{
+    public async Task Publish(IEnumerable<NotificationHandlerExecutor> handlerExecutors, INotification notification, CancellationToken cancellationToken)
+    {
+        log.Add("publisher");
+        foreach (var executor in handlerExecutors.Reverse())
+        {
+            await executor.HandlerCallback(notification, cancellationToken);
+        }
+    }
+}
